@@ -17,6 +17,7 @@ import time
 import tempfile
 import shutil
 import ctypes
+import re
 from pathlib import Path
 
 # ── ANSI colors ──────────────────────────────────────────────────────────────
@@ -137,6 +138,34 @@ def print_sizes(src: Path, dst: Path, show_ratio=False):
     if show_ratio and mb_src > 0:
         info(f"Saved  : {(1 - mb_dst / mb_src) * 100:.1f}%")
 
+# ── Disc header / USB loader layout ─────────────────────────────────────────
+def read_disc_header(iso: Path):
+    """Read (game_id, title) from the disc header inside an ISO file.
+    Game ID = 6 ASCII bytes at 0x00, internal title = 64 bytes at 0x20."""
+    with open(iso, "rb") as f:
+        hdr = f.read(0x60)
+    if len(hdr) < 0x60:
+        raise ValueError("file too small to be a Wii/GameCube disc image")
+    game_id = hdr[0:6].decode("ascii", errors="replace")
+    if not re.fullmatch(r"[A-Za-z0-9]{6}", game_id):
+        raise ValueError(f"invalid game ID in disc header: {game_id!r}")
+    title = hdr[0x20:0x60].split(b"\x00", 1)[0].decode("ascii", errors="replace").strip()
+    return game_id.upper(), title
+
+def sanitize_title(title: str, fallback: str) -> str:
+    title = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "", title)
+    title = re.sub(r"\s+", " ", title).strip(" .")
+    return title or fallback
+
+def wbfs_dest_for(iso: Path, cfg) -> Path:
+    """Build <output_wbfs>/<TITLE> [<GAMEID>]/<GAMEID>.wbfs from the ISO header."""
+    game_id, title = read_disc_header(iso)
+    folder = f"{sanitize_title(title, game_id)} [{game_id}]"
+    info(f"Disc header: ID={game_id}  Title='{title}'")
+    game_dir = get_output_dir(cfg, "wbfs") / folder
+    game_dir.mkdir(parents=True, exist_ok=True)
+    return game_dir / f"{game_id}.wbfs"
+
 # ── Conversions ──────────────────────────────────────────────────────────────
 def convert_wbfs_to_rvz(source: Path, cfg, dolphin: Path, wit: Path):
     out_dir = get_output_dir(cfg, "rvz")
@@ -183,9 +212,6 @@ def convert_wbfs_to_rvz(source: Path, cfg, dolphin: Path, wit: Path):
         ok(f"Removed temp folder: {tmp_dir}")
 
 def convert_rvz_to_wbfs(source: Path, cfg, dolphin: Path, wit: Path):
-    out_dir = get_output_dir(cfg, "wbfs")
-    dest = out_dir / (source.stem + ".wbfs")
-
     tmp_dir = Path(tempfile.mkdtemp(prefix="wii_conv_"))
     iso_tmp = tmp_dir / (source.stem + ".iso")
 
@@ -202,11 +228,16 @@ def convert_rvz_to_wbfs(source: Path, cfg, dolphin: Path, wit: Path):
             return False
 
         step(2, "ISO -> WBFS (wit)")
+        try:
+            dest = wbfs_dest_for(iso_tmp, cfg)
+        except ValueError as e:
+            error(f"Cannot read disc header: {e}")
+            return False
         info(f"Temp ISO : {iso_tmp}")
         info(f"Dest     : {dest}")
         if not run_cmd([
             str(wit), "copy", str(iso_tmp), str(dest),
-            "--wbfs", "--overwrite",
+            "--wbfs", "--split", "--overwrite",
         ], "ISO -> WBFS"):
             return False
 
@@ -251,15 +282,18 @@ def convert_iso_to_rvz(source: Path, cfg, dolphin: Path):
 
 def convert_iso_to_wbfs(source: Path, cfg, wit: Path):
     """The original ISO is NOT deleted."""
-    out_dir = get_output_dir(cfg, "wbfs")
-    dest = out_dir / (source.stem + ".wbfs")
+    try:
+        dest = wbfs_dest_for(source, cfg)
+    except ValueError as e:
+        error(f"Cannot read disc header: {e}")
+        return False
 
     step(1, "ISO -> WBFS (wit)")
     info(f"Source : {source}")
     info(f"Dest   : {dest}")
     if not run_cmd([
         str(wit), "copy", str(source), str(dest),
-        "--wbfs", "--overwrite",
+        "--wbfs", "--split", "--overwrite",
     ], "ISO -> WBFS"):
         return False
 
