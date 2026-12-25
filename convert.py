@@ -17,6 +17,8 @@ import time
 import tempfile
 import shutil
 import ctypes
+import re
+import msvcrt
 from pathlib import Path
 
 # ── ANSI colors ──────────────────────────────────────────────────────────────
@@ -55,6 +57,18 @@ rvz_compression = zstd
 rvz_compression_level = 5
 """
 
+# ── Pause ────────────────────────────────────────────────────────────────────
+def pause(msg="Press any key to close..."):
+    """Wait for a single key press (no Enter needed). Returns immediately if
+    there is no interactive console."""
+    print(f"\n{msg}", end="", flush=True)
+    try:
+        if sys.stdin is not None and sys.stdin.isatty():
+            msvcrt.getch()
+    except Exception:
+        pass
+    print()
+
 # ── Native Windows dialog ────────────────────────────────────────────────────
 def ask_format_dialog(filename: str) -> str:
     """
@@ -91,7 +105,7 @@ def load_config():
         info(f"config.ini not found - creating the default file in: {CONFIG_FILE}")
         CONFIG_FILE.write_text(DEFAULT_CONFIG, encoding="utf-8")
         warn("Open config.ini and set the paths to DolphinTool.exe and wit.exe!")
-        input("\nPress ENTER to exit...")
+        pause("Press any key to exit...")
         sys.exit(1)
     cfg = configparser.ConfigParser()
     cfg.read(CONFIG_FILE, encoding="utf-8")
@@ -136,6 +150,34 @@ def print_sizes(src: Path, dst: Path, show_ratio=False):
     info(f"Output : {mb_dst:,.1f} MB")
     if show_ratio and mb_src > 0:
         info(f"Saved  : {(1 - mb_dst / mb_src) * 100:.1f}%")
+
+# ── Disc header / USB loader layout ─────────────────────────────────────────
+def read_disc_header(iso: Path):
+    """Read (game_id, title) from the disc header inside an ISO file.
+    Game ID = 6 ASCII bytes at 0x00, internal title = 64 bytes at 0x20."""
+    with open(iso, "rb") as f:
+        hdr = f.read(0x60)
+    if len(hdr) < 0x60:
+        raise ValueError("file too small to be a Wii/GameCube disc image")
+    game_id = hdr[0:6].decode("ascii", errors="replace")
+    if not re.fullmatch(r"[A-Za-z0-9]{6}", game_id):
+        raise ValueError(f"invalid game ID in disc header: {game_id!r}")
+    title = hdr[0x20:0x60].split(b"\x00", 1)[0].decode("ascii", errors="replace").strip()
+    return game_id.upper(), title
+
+def sanitize_title(title: str, fallback: str) -> str:
+    title = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "", title)
+    title = re.sub(r"\s+", " ", title).strip(" .")
+    return title or fallback
+
+def wbfs_dest_for(iso: Path, cfg) -> Path:
+    """Build <output_wbfs>/<TITLE> [<GAMEID>]/<GAMEID>.wbfs from the ISO header."""
+    game_id, title = read_disc_header(iso)
+    folder = f"{sanitize_title(title, game_id)} [{game_id}]"
+    info(f"Disc header: ID={game_id}  Title='{title}'")
+    game_dir = get_output_dir(cfg, "wbfs") / folder
+    game_dir.mkdir(parents=True, exist_ok=True)
+    return game_dir / f"{game_id}.wbfs"
 
 # ── Conversions ──────────────────────────────────────────────────────────────
 def convert_wbfs_to_rvz(source: Path, cfg, dolphin: Path, wit: Path):
@@ -183,9 +225,6 @@ def convert_wbfs_to_rvz(source: Path, cfg, dolphin: Path, wit: Path):
         ok(f"Removed temp folder: {tmp_dir}")
 
 def convert_rvz_to_wbfs(source: Path, cfg, dolphin: Path, wit: Path):
-    out_dir = get_output_dir(cfg, "wbfs")
-    dest = out_dir / (source.stem + ".wbfs")
-
     tmp_dir = Path(tempfile.mkdtemp(prefix="wii_conv_"))
     iso_tmp = tmp_dir / (source.stem + ".iso")
 
@@ -202,11 +241,16 @@ def convert_rvz_to_wbfs(source: Path, cfg, dolphin: Path, wit: Path):
             return False
 
         step(2, "ISO -> WBFS (wit)")
+        try:
+            dest = wbfs_dest_for(iso_tmp, cfg)
+        except ValueError as e:
+            error(f"Cannot read disc header: {e}")
+            return False
         info(f"Temp ISO : {iso_tmp}")
         info(f"Dest     : {dest}")
         if not run_cmd([
             str(wit), "copy", str(iso_tmp), str(dest),
-            "--wbfs", "--overwrite",
+            "--wbfs", "--split", "--overwrite",
         ], "ISO -> WBFS"):
             return False
 
@@ -251,15 +295,18 @@ def convert_iso_to_rvz(source: Path, cfg, dolphin: Path):
 
 def convert_iso_to_wbfs(source: Path, cfg, wit: Path):
     """The original ISO is NOT deleted."""
-    out_dir = get_output_dir(cfg, "wbfs")
-    dest = out_dir / (source.stem + ".wbfs")
+    try:
+        dest = wbfs_dest_for(source, cfg)
+    except ValueError as e:
+        error(f"Cannot read disc header: {e}")
+        return False
 
     step(1, "ISO -> WBFS (wit)")
     info(f"Source : {source}")
     info(f"Dest   : {dest}")
     if not run_cmd([
         str(wit), "copy", str(source), str(dest),
-        "--wbfs", "--overwrite",
+        "--wbfs", "--split", "--overwrite",
     ], "ISO -> WBFS"):
         return False
 
@@ -271,6 +318,42 @@ def convert_iso_to_wbfs(source: Path, cfg, wit: Path):
     return True
 
 # ── Main ─────────────────────────────────────────────────────────────────────
+def process_file(source: Path, cfg, dolphin: Path, wit: Path, iso_choice: list) -> bool:
+    step(0, "Checking source file")
+    if not source.exists():
+        error(f"File not found: {source}")
+        return False
+
+    ext = source.suffix.lower()
+    if ext not in (".rvz", ".wbfs", ".iso"):
+        error(f"Unsupported format: '{ext}' (supported: .rvz .wbfs .iso)")
+        return False
+
+    ok(f"File : {source.name} ({source.stat().st_size / 1_048_576:,.1f} MB)")
+
+    if ext == ".wbfs":
+        return convert_wbfs_to_rvz(source, cfg, dolphin, wit)
+    if ext == ".rvz":
+        return convert_rvz_to_wbfs(source, cfg, dolphin, wit)
+
+    # ISO: ask once per batch, reuse the answer for every ISO
+    if not iso_choice:
+        iso_choice.append(ask_format_dialog(source.name))
+        info(f"Selected format for all ISOs: {iso_choice[0].upper()}")
+    if iso_choice[0] == "rvz":
+        return convert_iso_to_rvz(source, cfg, dolphin)
+    return convert_iso_to_wbfs(source, cfg, wit)
+
+def require_tool(cfg, key, label):
+    path, found = resolve_tool(cfg, key)
+    if not found:
+        error(f"{label} not found: {path}")
+        error(f"Edit '{key}' in config.ini.")
+        pause("Press any key to exit...")
+        sys.exit(1)
+    ok(f"{label} : {path}")
+    return path
+
 def main():
     print(f"\n{BOLD}{CYAN}=========================================={RESET}")
     print(f"{BOLD}{CYAN} Wii Converter | RVZ <-> WBFS <-> ISO{RESET}")
@@ -278,79 +361,41 @@ def main():
 
     if len(sys.argv) < 2:
         warn("No file specified.")
-        warn("Drag and drop a .rvz, .wbfs, or .iso file onto the script or the .exe.")
-        input("\nPress ENTER to exit...")
+        warn("Drag and drop one or more .rvz, .wbfs, or .iso files onto the script or the .exe.")
+        pause("Press any key to exit...")
         sys.exit(1)
 
-    source = Path(sys.argv[1]).resolve()
-
-    step(0, "Checking source file")
-    if not source.exists():
-        error(f"File not found: {source}")
-        input("\nPress ENTER to exit...")
-        sys.exit(1)
-
-    ext = source.suffix.lower()
-    if ext not in (".rvz", ".wbfs", ".iso"):
-        error(f"Unsupported format: '{ext}'")
-        error("Supported formats: .rvz .wbfs .iso")
-        input("\nPress ENTER to exit...")
-        sys.exit(1)
-
-    ok(f"File : {source.name} ({source.stat().st_size / 1_048_576:,.1f} MB)")
+    sources = [Path(a).resolve() for a in sys.argv[1:]]
     ok(f"Base : {BASE_DIR}")
+    ok(f"Files queued : {len(sources)}")
 
     cfg = load_config()
+    dolphin = require_tool(cfg, "dolphin_tool", "DolphinTool")
+    wit = require_tool(cfg, "wit_tool", "WIT")
 
-    dolphin, found = resolve_tool(cfg, "dolphin_tool")
-    if not found:
-        error(f"DolphinTool.exe not found: {dolphin}")
-        error("Edit 'dolphin_tool' in config.ini.")
-        input("\nPress ENTER to exit...")
-        sys.exit(1)
-    ok(f"DolphinTool : {dolphin}")
+    iso_choice = []
+    results = []
+    for n, source in enumerate(sources, 1):
+        print(f"\n{BOLD}{CYAN}######## File {n} of {len(sources)}: {source.name}{RESET}")
+        try:
+            success = process_file(source, cfg, dolphin, wit, iso_choice)
+        except Exception as e:  # keep the batch going
+            error(f"Unexpected error: {e}")
+            success = False
+        results.append((source, success))
 
-    wit, found = resolve_tool(cfg, "wit_tool")
-    if not found:
-        error(f"wit.exe not found: {wit}")
-        error("Edit 'wit_tool' in config.ini.")
-        input("\nPress ENTER to exit...")
-        sys.exit(1)
-    ok(f"WIT : {wit}")
-
-    # ── Output format selection for ISO ────────────────────────────────────
-    iso_target_fmt = None
-    if ext == ".iso":
-        iso_target_fmt = ask_format_dialog(source.name)
-        info(f"Selected format: {iso_target_fmt.upper()}")
-
-    fmt_dest = {
-        ".wbfs": "rvz",
-        ".rvz": "wbfs",
-        ".iso": iso_target_fmt,
-    }[ext]
-
-    out_dir = get_output_dir(cfg, fmt_dest)
-    ok(f"Output dir : {out_dir}")
-
-    # ── Conversion ──────────────────────────────────────────────────────────
-    if ext == ".wbfs":
-        success = convert_wbfs_to_rvz(source, cfg, dolphin, wit)
-    elif ext == ".rvz":
-        success = convert_rvz_to_wbfs(source, cfg, dolphin, wit)
-    elif ext == ".iso" and iso_target_fmt == "rvz":
-        success = convert_iso_to_rvz(source, cfg, dolphin)
-    elif ext == ".iso" and iso_target_fmt == "wbfs":
-        success = convert_iso_to_wbfs(source, cfg, wit)
-
+    print(f"\n{BOLD}{CYAN}======== Summary ========{RESET}")
+    for source, success in results:
+        print(f"  {GREEN + 'OK  ' if success else RED + 'FAIL'}{RESET}  {source.name}")
+    failed = sum(1 for _, s in results if not s)
     print()
-    if success:
-        print(f"{BOLD}{GREEN}OK Conversion completed successfully!{RESET}")
+    if failed:
+        print(f"{BOLD}{RED}XX {failed} of {len(results)} conversion(s) failed. Check the messages above.{RESET}")
     else:
-        print(f"{BOLD}{RED}XX Conversion failed. Check the messages above.{RESET}")
+        print(f"{BOLD}{GREEN}OK All {len(results)} conversion(s) completed successfully!{RESET}")
 
-    input("\nPress ENTER to close...")
-    sys.exit(0 if success else 1)
+    pause()
+    sys.exit(1 if failed else 0)
 
 if __name__ == "__main__":
     main()
